@@ -105,6 +105,17 @@ class NonogramSolver {
   readonly commonCells: Int32Array;
   readonly commonVals: Uint8Array;
 
+  // Iterative DFS stacks (eliminates JS recursion depth risk)
+  readonly smallCell: Int32Array;
+  readonly smallVal: Uint8Array;
+  readonly smallBase: Int32Array;
+  readonly smallPhase: Uint8Array;
+  readonly decDepth: Int32Array;
+  readonly decCell: Int32Array;
+  readonly decVal: Uint8Array;
+  readonly decBase: Int32Array;
+  readonly decPhase: Uint8Array;
+
   // Deterministic work budgeting
   workUnits = 0;
   readonly maxWork: number;
@@ -113,7 +124,7 @@ class NonogramSolver {
   smallBt = 0;
   curCfg: SearchConfig | null = null;
 
-  constructor(puzzle: Puzzle) {
+  constructor(puzzle: Puzzle, maxWorkOverride?: number) {
     const W = puzzle.width;
     const H = puzzle.height;
     const N = W * H;
@@ -211,7 +222,18 @@ class NonogramSolver {
     this.commonCells = new Int32Array(N);
     this.commonVals = new Uint8Array(N);
 
-    this.maxWork = Math.max(40_000_000, N * 85_000);
+    this.smallCell = new Int32Array(N + 2);
+    this.smallVal = new Uint8Array(N + 2);
+    this.smallBase = new Int32Array(N + 2);
+    this.smallPhase = new Uint8Array(N + 2);
+    this.decDepth = new Int32Array(N + 2);
+    this.decCell = new Int32Array(N + 2);
+    this.decVal = new Uint8Array(N + 2);
+    this.decBase = new Int32Array(N + 2);
+    this.decPhase = new Uint8Array(N + 2);
+
+    this.maxWork = maxWorkOverride ?? Math.max(40_000_000, N * 200_000);
+    this.curBudgetCap = this.maxWork;
   }
 
   private enqueue(li: number): void {
@@ -488,6 +510,7 @@ class NonogramSolver {
           }
         }
       }
+      this.workUnits += jHi - jLo + 1;
       const tmp = curB;
       curB = prevB;
       prevB = tmp;
@@ -651,6 +674,8 @@ class NonogramSolver {
     sMax[0] = prevHi;
     rowScale[0] = 1.0;
 
+    let ops = L * 2 + prevHi + 1;
+
     for (let j = 1; j <= K; j++) {
       const b = clue[j - 1]!;
       const mi = minI[j]!;
@@ -660,6 +685,7 @@ class NonogramSolver {
       let mx = 0.0;
       let curLo = -1;
       let curHi = -1;
+      let rowOps = slack - prevLo + 1;
       for (let s = prevLo; s <= slack; s++) {
         const pos = mi + s - 1;
         const ew = w0[pos]!;
@@ -676,6 +702,7 @@ class NonogramSolver {
               let prod = prev * ew;
               for (let t = p; t < p + b; t++) prod *= w1[t]!;
               val += prod;
+              rowOps += b;
             }
           }
         }
@@ -686,20 +713,30 @@ class NonogramSolver {
           if (val > mx) mx = val;
         }
       }
-      this.workUnits += (slack - prevLo + 1) * 2;
-      if (mx === 0.0) return false;
+      ops += rowOps;
+      if (mx <= 1e-300 || !Number.isFinite(mx)) {
+        this.workUnits += ops;
+        return false;
+      }
       rowScale[j] = mx;
       const inv = 1.0 / mx;
       for (let s = curLo; s <= curHi; s++) cntF[rOff + s]! *= inv;
+      ops += curHi - curLo + 1;
       sMin[j] = curLo;
       sMax[j] = curHi;
       prevLo = curLo;
       prevHi = curHi;
     }
 
-    if (sMax[K] !== slack) return false;
+    if (sMax[K] !== slack) {
+      this.workUnits += ops;
+      return false;
+    }
     const total = cntF[K * stride + slack]!;
-    if (total === 0.0) return false;
+    if (total <= 1e-300 || !Number.isFinite(total)) {
+      this.workUnits += ops;
+      return false;
+    }
 
     const fillP = this.fillP;
     const emptyP = this.emptyP;
@@ -722,6 +759,7 @@ class NonogramSolver {
       const pLo = sMin[j - 1]!;
       const pHi = sMax[j - 1]!;
       prevB.fill(0.0, pLo, pHi + 1);
+      let rowOps = jHi - jLo + 1;
       for (let s = jHi; s >= jLo; s--) {
         const cb = curB[s]!;
         if (cb === 0.0) continue;
@@ -744,10 +782,12 @@ class NonogramSolver {
               prevB[s]! += bw * cb;
               for (let x = p; x < p + b; x++) fillP[x]! += mass;
               if (pos < L) emptyP[pos]! += mass;
+              rowOps += b * 2;
             }
           }
         }
       }
+      ops += rowOps;
       const tmp = curB;
       curB = prevB;
       prevB = tmp;
@@ -764,16 +804,20 @@ class NonogramSolver {
         curB[s - 1]! += ew * cb;
       }
     }
+    ops += sMax[0]! + 1 + L * 2;
+    this.workUnits += ops;
 
     for (let x = 0, pos = start; x < L; x++, pos += step) {
       if (grid[pos] !== 3) continue;
       const m1 = fillP[x]! / w1[x]!;
       const m0 = emptyP[x]! / w0[x]!;
-      if (m1 + m0 > 0.0) {
+      if (Number.isFinite(m1) && Number.isFinite(m0) && m1 + m0 > 0.0) {
         let ext = Math.log((m1 + 1e-12) / (m0 + 1e-12));
-        if (ext > 14.0) ext = 14.0;
-        else if (ext < -14.0) ext = -14.0;
-        outLlr[pos] = damping * outLlr[pos]! + (1.0 - damping) * ext;
+        if (Number.isFinite(ext)) {
+          if (ext > 14.0) ext = 14.0;
+          else if (ext < -14.0) ext = -14.0;
+          outLlr[pos] = damping * outLlr[pos]! + (1.0 - damping) * ext;
+        }
       }
     }
     return true;
@@ -803,6 +847,7 @@ class NonogramSolver {
     }
 
     for (let it = 0; it < iters; it++) {
+      if (this.workUnits >= this.curBudgetCap) break;
       const d = reset && it === 0 && seed === 0 ? 0.0 : damp;
       if (!colFirst) {
         for (let r = 0; r < H; r++) this.bpLine(r, llrC, llrR, d, temp);
@@ -922,74 +967,113 @@ class NonogramSolver {
       }
     }
     this.undo(base);
+    this.clearQueue();
     return false;
   }
 
-  // Exact DFS ordered by most-constrained line first
+  // Iterative exact DFS ordered by most-constrained line first
   private dfsSmall(): number {
-    if (this.trailLen === this.N) return 1;
-    if (this.smallBt <= 0 || this.workUnits >= this.maxWork) return 0;
-
+    const N = this.N;
     const grid = this.grid;
     const llrR = this.llrR;
     const llrC = this.llrC;
     const llrTot = this.llrTot;
+    const stCell = this.smallCell;
+    const stVal = this.smallVal;
+    const stBase = this.smallBase;
+    const stPhase = this.smallPhase;
 
-    let bestLi = -1;
-    let bestUnk = 1_000_000;
-    for (let li = 0; li < this.numLines; li++) {
-      const u = this.lineUnk[li]!;
-      if (u > 0 && u < bestUnk) {
-        bestUnk = u;
-        bestLi = li;
-      }
-    }
-    if (bestLi < 0) return 1;
+    let sp = 0;
+    let ret = -2;
 
-    const L = this.lineLen[bestLi]!;
-    const st = this.lineStart[bestLi]!;
-    const step = this.lineStep[bestLi]!;
-    let u = -1;
-    let bestSc = -1e9;
-    for (let x = 0, pos = st; x < L; x++, pos += step) {
-      if (grid[pos] === 3) {
-        const lr = llrR[pos]!;
-        const lc = llrC[pos]!;
-        const sc =
-          lr * lc > 0.0
-            ? Math.min(Math.abs(lr), Math.abs(lc)) * 10.0 + Math.abs(llrTot[pos]!)
-            : Math.abs(llrTot[pos]!);
-        if (sc > bestSc) {
-          bestSc = sc;
-          u = pos;
+    while (true) {
+      if (ret === -2) {
+        if (this.trailLen === N) return 1;
+        if (this.smallBt <= 0 || this.workUnits >= this.curBudgetCap) {
+          ret = 0;
+        } else {
+          let bestLi = -1;
+          let bestUnk = 1_000_000;
+          for (let li = 0; li < this.numLines; li++) {
+            const unk = this.lineUnk[li]!;
+            if (unk > 0 && unk < bestUnk) {
+              bestUnk = unk;
+              bestLi = li;
+            }
+          }
+          if (bestLi < 0) return 1;
+
+          const L = this.lineLen[bestLi]!;
+          const st = this.lineStart[bestLi]!;
+          const step = this.lineStep[bestLi]!;
+          let u = -1;
+          let bestSc = -1e9;
+          for (let x = 0, pos = st; x < L; x++, pos += step) {
+            if (grid[pos] === 3) {
+              const lr = llrR[pos]!;
+              const lc = llrC[pos]!;
+              const sc =
+                lr * lc > 0.0
+                  ? Math.min(Math.abs(lr), Math.abs(lc)) * 10.0 + Math.abs(llrTot[pos]!)
+                  : Math.abs(llrTot[pos]!);
+              if (u < 0 || sc > bestSc) {
+                bestSc = Number.isFinite(sc) ? sc : -1e9;
+                u = pos;
+              }
+            }
+          }
+          if (u < 0) return 1;
+
+          const v1 = llrTot[u]! >= 0.0 ? 2 : 1;
+          const base = this.trailLen;
+          stCell[sp] = u;
+          stVal[sp] = v1;
+          stBase[sp] = base;
+          stPhase[sp] = 1;
+          sp++;
+
+          if (this.assign(u, v1) && this.propagate()) {
+            ret = -2;
+          } else {
+            ret = -1;
+          }
         }
       }
-    }
 
-    const v1 = llrTot[u]! >= 0.0 ? 2 : 1;
-    const base = this.trailLen;
-    if (this.assign(u, v1) && this.propagate()) {
-      const r1 = this.dfsSmall();
-      if (r1 === 1) return 1;
-      if (r1 === 0) {
+      while (ret !== -2) {
+        if (sp === 0) return ret;
+        sp--;
+        const u = stCell[sp]!;
+        const v1 = stVal[sp]!;
+        const base = stBase[sp]!;
+        const phase = stPhase[sp]!;
+
         this.undo(base);
-        return 0;
+        this.clearQueue();
+
+        if (phase === 1) {
+          if (ret === 0) continue;
+          this.smallBt--;
+          if (this.smallBt <= 0 || this.workUnits >= this.curBudgetCap) {
+            ret = 0;
+            continue;
+          }
+          if (this.assign(u, 3 - v1) && this.propagate()) {
+            stCell[sp] = u;
+            stVal[sp] = v1;
+            stBase[sp] = base;
+            stPhase[sp] = 2;
+            sp++;
+            ret = -2;
+          } else {
+            this.undo(base);
+            this.clearQueue();
+            ret = -1;
+          }
+        }
+        // phase === 2: already undone to base, keep propagating ret (0 or -1)
       }
     }
-    this.undo(base);
-    this.smallBt--;
-    if (this.smallBt <= 0) return 0;
-
-    if (this.assign(u, 3 - v1) && this.propagate()) {
-      const r2 = this.dfsSmall();
-      if (r2 === 1) return 1;
-      if (r2 === 0) {
-        this.undo(base);
-        return 0;
-      }
-    }
-    this.undo(base);
-    return -1;
   }
 
   private pickDecimateCell(useAgree: boolean): { cell: number; conf: number; val: number } {
@@ -1019,9 +1103,9 @@ class NonogramSolver {
           conf = 0.0;
           sc = Math.abs(lt) * 0.1;
         }
-        if (sc > bestScore) {
-          bestScore = sc;
-          bestConf = conf;
+        if (bestCell < 0 || sc > bestScore) {
+          bestScore = Number.isFinite(sc) ? sc : -1e9;
+          bestConf = Number.isFinite(conf) ? conf : 0.0;
           bestCell = i;
           bestVal = lt >= 0.0 ? 2 : 1;
         }
@@ -1031,9 +1115,9 @@ class NonogramSolver {
         if (grid[i] !== 3) continue;
         const lt = llrTot[i]!;
         const a = Math.abs(lt);
-        if (a > bestScore) {
-          bestScore = a;
-          bestConf = a * 0.5;
+        if (bestCell < 0 || a > bestScore) {
+          bestScore = Number.isFinite(a) ? a : -1e9;
+          bestConf = Number.isFinite(a) ? a * 0.5 : 0.0;
           bestCell = i;
           bestVal = lt >= 0.0 ? 2 : 1;
         }
@@ -1042,78 +1126,146 @@ class NonogramSolver {
     return { cell: bestCell, conf: bestConf, val: bestVal };
   }
 
-  private dfsDecimate(depth: number, stepsSinceBP: number): number {
-    if (this.trailLen === this.N) return 1;
-    if (this.workUnits >= this.curBudgetCap || this.btLeft <= 0) return 0;
-
+  private dfsDecimate(): number {
     const cfg = this.curCfg!;
     const N = this.N;
-    const rem = N - this.trailLen;
-    if (rem <= 180) {
-      this.smallBt = 600;
-      const r = this.dfsSmall();
-      if (r === 1) return 1;
-      return r === -1 ? -1 : 0;
-    }
+    const stDepth = this.decDepth;
+    const stCell = this.decCell;
+    const stVal = this.decVal;
+    const stBase = this.decBase;
+    const stPhase = this.decPhase;
 
-    let pick = this.pickDecimateCell(cfg.useAgree);
-    if (pick.cell < 0) return 1;
+    let sp = 0;
+    let curDepth = 0;
+    let curSteps = 0;
+    let ret = -2;
 
-    const maxBatch =
-      pick.conf >= 5.0
-        ? Math.min(cfg.batch, Math.max(2, (rem * 0.02) | 0))
-        : pick.conf >= 2.5
-          ? Math.min(cfg.batch, 4)
-          : 1;
+    while (true) {
+      if (ret === -2) {
+        if (this.trailLen === N) return 1;
+        if (this.workUnits >= this.curBudgetCap || this.btLeft <= 0) {
+          ret = 0;
+        } else {
+          const rem = N - this.trailLen;
+          if (rem <= 180) {
+            this.smallBt = 600;
+            const r = this.dfsSmall();
+            if (r === 1) return 1;
+            ret = r === -1 ? -1 : 0;
+          } else {
+            let pick = this.pickDecimateCell(cfg.useAgree);
+            if (pick.cell < 0) return 1;
 
-    if (stepsSinceBP >= maxBatch) {
-      const it = pick.conf >= 4.0 ? cfg.stepIt : cfg.stepIt + 6;
-      this.runBP(it, false, cfg.damp, cfg.colFirst, cfg.temp, 0);
-      const bad = this.evalRounded();
-      if (bad === 0) return 1;
-      if (bad <= this.numLines * 0.45 && this.tryBPRepair(3.0, 80, cfg.useAgree)) return 1;
-      stepsSinceBP = 0;
-      pick = this.pickDecimateCell(cfg.useAgree);
-      if (pick.cell < 0) return 1;
-    }
+            const maxBatch =
+              pick.conf >= 5.0
+                ? Math.min(cfg.batch, Math.max(2, (rem * 0.02) | 0))
+                : pick.conf >= 2.5
+                  ? Math.min(cfg.batch, 4)
+                  : 1;
 
-    const base = this.trailLen;
-    if (this.assign(pick.cell, pick.val) && this.propagate()) {
-      const gained = this.trailLen - base;
-      const r1 = this.dfsDecimate(depth + 1, gained > 15 ? maxBatch : stepsSinceBP + 1);
-      if (r1 === 1) return 1;
-      if (r1 === 0) {
+            if (curSteps >= maxBatch) {
+              const it = pick.conf >= 4.0 ? cfg.stepIt : cfg.stepIt + 6;
+              this.runBP(it, false, cfg.damp, cfg.colFirst, cfg.temp, 0);
+              const bad = this.evalRounded();
+              if (bad === 0) return 1;
+              if (bad <= this.numLines * 0.45 && this.tryBPRepair(3.0, 80, cfg.useAgree)) return 1;
+              if (this.workUnits >= this.curBudgetCap) {
+                ret = 0;
+              } else {
+                curSteps = 0;
+                pick = this.pickDecimateCell(cfg.useAgree);
+                if (pick.cell < 0) return 1;
+              }
+            }
+
+            if (ret === -2) {
+              const base = this.trailLen;
+              stDepth[sp] = curDepth;
+              stCell[sp] = pick.cell;
+              stVal[sp] = pick.val;
+              stBase[sp] = base;
+              stPhase[sp] = 1;
+              sp++;
+
+              if (this.assign(pick.cell, pick.val) && this.propagate()) {
+                const gained = this.trailLen - base;
+                curDepth = curDepth + 1;
+                curSteps = gained > 15 ? maxBatch : curSteps + 1;
+                ret = -2;
+              } else {
+                ret = -1;
+              }
+            }
+          }
+        }
+      }
+
+      while (ret !== -2) {
+        if (sp === 0) return ret;
+        sp--;
+        const depth = stDepth[sp]!;
+        const cell = stCell[sp]!;
+        const val = stVal[sp]!;
+        const base = stBase[sp]!;
+        const phase = stPhase[sp]!;
+
         this.undo(base);
-        return 0;
+        this.clearQueue();
+
+        if (phase === 1) {
+          if (ret === 0) continue;
+          this.btLeft--;
+          if (this.workUnits >= this.curBudgetCap || this.btLeft <= 0) {
+            ret = 0;
+            continue;
+          }
+
+          if (depth === 0) {
+            if (!this.assign(cell, 3 - val) || !this.propagate()) {
+              this.undo(base);
+              this.clearQueue();
+              ret = -1;
+              continue;
+            }
+            if (this.trailLen === N) return 1;
+            this.runBP(12, false, cfg.damp, cfg.colFirst, cfg.temp, 0);
+            if (this.evalRounded() === 0) return 1;
+            stDepth[sp] = 0;
+            stCell[sp] = cell;
+            stVal[sp] = val;
+            stBase[sp] = base;
+            stPhase[sp] = 2;
+            sp++;
+            curDepth = 0;
+            curSteps = 0;
+            ret = -2;
+          } else {
+            if (this.assign(cell, 3 - val) && this.propagate()) {
+              this.runBP(cfg.stepIt + 4, false, cfg.damp, cfg.colFirst, cfg.temp, 0);
+              if (this.evalRounded() === 0) return 1;
+              stDepth[sp] = depth;
+              stCell[sp] = cell;
+              stVal[sp] = val;
+              stBase[sp] = base;
+              stPhase[sp] = 2;
+              sp++;
+              curDepth = depth + 1;
+              curSteps = 0;
+              ret = -2;
+            } else {
+              this.undo(base);
+              this.clearQueue();
+              ret = -1;
+            }
+          }
+        }
+        // phase === 2: already undone to base, keep propagating ret (0 or -1)
       }
     }
-    this.undo(base);
-    this.btLeft--;
-    if (this.workUnits >= this.curBudgetCap || this.btLeft <= 0) return 0;
-
-    if (depth === 0) {
-      if (!this.assign(pick.cell, 3 - pick.val) || !this.propagate()) return -1;
-      if (this.trailLen === N) return 1;
-      this.runBP(12, false, cfg.damp, cfg.colFirst, cfg.temp, 0);
-      if (this.evalRounded() === 0) return 1;
-      return this.dfsDecimate(0, 0);
-    }
-
-    if (this.assign(pick.cell, 3 - pick.val) && this.propagate()) {
-      this.runBP(cfg.stepIt + 4, false, cfg.damp, cfg.colFirst, cfg.temp, 0);
-      if (this.evalRounded() === 0) return 1;
-      const r2 = this.dfsDecimate(depth + 1, 0);
-      if (r2 === 1) return 1;
-      if (r2 === 0) {
-        this.undo(base);
-        return 0;
-      }
-    }
-    this.undo(base);
-    return -1;
   }
 
-  private runConfig(cfg: SearchConfig, budgetCap: number): boolean {
+  // Returns: 1 = verified solution found, -1 = provably unsolvable (no speculative freeze), 0 = inconclusive
+  private runConfig(cfg: SearchConfig, budgetCap: number): number {
     const W = this.W;
     const H = this.H;
     const N = this.N;
@@ -1123,20 +1275,31 @@ class NonogramSolver {
     const candBuf = this.candBuf;
     const lineOk = this.lineOk;
     const rootTrail = this.trailLen;
+    this.curBudgetCap = budgetCap;
 
     let first = true;
     for (const addIt of cfg.stages) {
       if (this.workUnits >= budgetCap) {
         this.undo(rootTrail);
-        return false;
+        this.clearQueue();
+        return 0;
       }
       this.runBP(addIt, first, cfg.damp, cfg.colFirst, cfg.temp, first ? cfg.seed : 0);
       first = false;
       const bad = this.evalRounded();
-      if (bad === 0) return true;
+      if (bad === 0) {
+        if (this.verifyGrid(this.grid)) return 1;
+        this.undo(rootTrail);
+        this.clearQueue();
+        return 0;
+      }
       if (bad <= this.numLines * 0.45) {
-        if (this.tryBPRepair(2.0, 120, cfg.useAgree)) return true;
-        if (this.tryBPRepair(6.0, 120, cfg.useAgree)) return true;
+        if (this.tryBPRepair(2.0, 120, cfg.useAgree) || this.tryBPRepair(6.0, 120, cfg.useAgree)) {
+          if (this.verifyGrid(this.grid)) return 1;
+          this.undo(rootTrail);
+          this.clearQueue();
+          return 0;
+        }
       }
     }
 
@@ -1144,8 +1307,18 @@ class NonogramSolver {
     if (cfg.freezeT > 0.0) {
       for (let pass = 0; pass < 14 && this.workUnits < budgetCap; pass++) {
         const bad = this.evalRounded();
-        if (bad === 0) return true;
-        if (this.tryBPRepair(1.5, 140, true)) return true;
+        if (bad === 0) {
+          if (this.verifyGrid(this.grid)) return 1;
+          this.undo(rootTrail);
+          this.clearQueue();
+          return 0;
+        }
+        if (this.tryBPRepair(1.5, 140, true)) {
+          if (this.verifyGrid(this.grid)) return 1;
+          this.undo(rootTrail);
+          this.clearQueue();
+          return 0;
+        }
         const before = this.trailLen;
         const agreeT = pass === 0 ? cfg.freezeT : Math.max(3.5, cfg.freezeT - 2.0 * Math.min(pass, 4));
         let ok = true;
@@ -1169,21 +1342,34 @@ class NonogramSolver {
         }
         if (!ok || added < 12 || !this.propagate()) {
           this.undo(before);
+          this.clearQueue();
           break;
         }
-        if (this.trailLen === N) return true;
+        if (this.trailLen === N) {
+          if (this.verifyGrid(this.grid)) return 1;
+          this.undo(rootTrail);
+          this.clearQueue();
+          return 0;
+        }
         this.runBP(28, false, cfg.damp, cfg.colFirst, cfg.temp, 0);
       }
     }
 
+    const speculative = this.trailLen > rootTrail;
     this.btLeft = cfg.btCap;
     this.curCfg = cfg;
     this.curBudgetCap = budgetCap;
-    const res = this.dfsDecimate(0, 0);
-    if (res === 1) return true;
-    if (res === -1) return false;
+    const res = this.dfsDecimate();
+    if (res === 1) {
+      if (this.verifyGrid(this.grid)) return 1;
+      this.undo(rootTrail);
+      this.clearQueue();
+      return 0;
+    }
     this.undo(rootTrail);
-    return false;
+    this.clearQueue();
+    if (res === -1 && !speculative) return -1;
+    return 0;
   }
 
   solve(): Uint8Array {
@@ -1211,14 +1397,26 @@ class NonogramSolver {
       { damp: 0.70, temp: 0.90, stages: [80, 120],     stepIt: 8, batch: 4,  btCap: 26, colFirst: true,  seed: 4, useAgree: true,  freezeT: 12.0 },
     ];
 
-    const perBudget = Math.floor(this.maxWork / 4);
-    for (let i = 0; i < configs.length && this.workUnits < this.maxWork; i++) {
-      if (this.runConfig(configs[i]!, Math.min(this.maxWork, this.workUnits + perBudget))) {
+    const rootTrail = this.trailLen;
+    const remBudget = Math.max(0, this.maxWork - this.workUnits);
+    const finalReserve = Math.floor(remBudget / 7);
+    const configLimit = this.maxWork - finalReserve;
+
+    for (let i = 0; i < configs.length && this.workUnits < configLimit; i++) {
+      const fairShare = Math.floor((configLimit - this.workUnits) / (configs.length - i));
+      if (fairShare <= 0) break;
+      const res = this.runConfig(configs[i]!, this.workUnits + fairShare);
+      if (res === 1) {
         if (this.verifyGrid(this.grid)) return this.grid;
+        this.undo(rootTrail);
+        this.clearQueue();
+      } else if (res === -1) {
+        return this.grid;
       }
     }
 
-    // Final exact fallback: most-constrained-line DFS
+    // Final exact fallback: most-constrained-line DFS with reserved budget
+    this.curBudgetCap = this.maxWork;
     this.smallBt = 50_000;
     this.dfsSmall();
     return this.grid;
@@ -1244,10 +1442,29 @@ class NonogramSolver {
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
-for (const id of readdirSync(I).sort()) {
+const ids = readdirSync(I).sort();
+const items = ids.map((id) => {
   const puzzle = parsePuzzle(readFileSync(join(I, id, 'puzzle.txt'), 'utf8'));
-  const solver = new NonogramSolver(puzzle);
+  const n = puzzle.width * puzzle.height;
+  return { id, puzzle, weight: Math.max(400, n) };
+});
+
+const order = items.slice().sort((a, b) => a.weight - b.weight || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+
+const TOTAL_WORK_BUDGET = 3_400_000_000;
+let remTotalWork = TOTAL_WORK_BUDGET;
+let remWeight = 0;
+for (const it of order) remWeight += it.weight;
+
+for (const it of order) {
+  const n = it.puzzle.width * it.puzzle.height;
+  const share = remWeight > 0 ? Math.floor((remTotalWork * it.weight) / remWeight) : 0;
+  const perPuzzleMax = Math.max(40_000_000, Math.min(Math.floor(TOTAL_WORK_BUDGET * 0.30), n * 200_000));
+  const budget = Math.max(2_000_000, Math.min(perPuzzleMax, share));
+  const solver = new NonogramSolver(it.puzzle, budget);
   solver.solve();
-  mkdirSync(join(O, id), { recursive: true });
-  writeFileSync(join(O, id, 'solution.txt'), solver.format());
+  remTotalWork = Math.max(0, remTotalWork - solver.workUnits);
+  remWeight -= it.weight;
+  mkdirSync(join(O, it.id), { recursive: true });
+  writeFileSync(join(O, it.id, 'solution.txt'), solver.format());
 }
